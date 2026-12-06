@@ -4,7 +4,6 @@
 #include <BatteryMonitor.h>
 #include <InputManager.h>
 #include <Logging.h>
-#include <Wire.h>
 #include <freertos/semphr.h>
 
 #include <cassert>
@@ -18,17 +17,21 @@ class HalPowerManager {
   int normalFreq = 0;  // MHz
   bool isLowPower = false;
 
-  // I2C fuel gauge configuration for X3 battery monitoring
-  bool _batteryUseI2C = false;                   // True if using I2C fuel gauge (X3), false for ADC (X4)
   mutable int _batteryCachedPercent = 0;         // Last read battery percentage (0-100)
   mutable unsigned long _batteryLastPollMs = 0;  // Timestamp of last battery read in milliseconds
 
   enum LockMode { None, NormalSpeed };
   LockMode currentLockMode = None;
-  SemaphoreHandle_t modeMutex = nullptr;  // Protect access to currentLockMode
+  SemaphoreHandle_t modeMutex = nullptr;  // Protect lock mode, clock transitions, and isLowPower
 
  public:
-  static constexpr int LOW_POWER_FREQ = 10;                    // MHz
+  enum class LightSleepWakeReason : uint8_t { Timer, PowerButton, Failed };
+
+#if BOARD_HAS_PSRAM
+  static constexpr int LOW_POWER_FREQ = 80;  // MHz
+#else
+  static constexpr int LOW_POWER_FREQ = 10;  // MHz
+#endif
   static constexpr unsigned long IDLE_POWER_SAVING_MS = 3000;  // ms
   static constexpr unsigned long BATTERY_POLL_MS = 1500;       // ms
 
@@ -39,7 +42,28 @@ class HalPowerManager {
 
   // Setup wake up GPIO and enter deep sleep
   // Should be called inside main loop() to handle the currentLockMode
-  void startDeepSleep(HalGPIO& gpio) const;
+  // wakeOnHeldButton: arm the wake without waiting for the power button's
+  // release, so a press that is still down wakes the device straight back up
+  // through the normal power-button wake path.
+  void startDeepSleep(HalGPIO& gpio, bool wakeOnHeldButton = false) const;
+
+#if FREEINK_DEVICE_PICCO
+  // While USB powers the device, light-sleep instead of deep sleep (deep sleep
+  // cannot observe the charger), calling onStatus whenever the charging state
+  // or percentage changes. Returns true when the power button ended the hold,
+  // false when USB went away or was never present.
+  bool holdWhileUsbPowered(HalGPIO& gpio, void (*onStatus)(bool charging, uint16_t percent)) const;
+#endif
+
+  // True when this board can run a light-sleep cycle at all. Only the
+  // runtime-selected X3 profiles and Read Pico have validated standby wake
+  // wiring; every other target reports false. Read Pico's is valid whenever the
+  // FCA9555 came up, and its wake set is armed in HalPowerManager.cpp (IOE INT#
+  // GPIO41, low level) rather than from a GPIO power pin.
+  bool canStandbyLightSleep(const HalGPIO& gpio) const;
+
+  // Enter one light-sleep cycle. GPIO and timer wake sources are removed before returning.
+  LightSleepWakeReason lightSleepFor(uint32_t seconds) const;
 
   // Get battery percentage (range 0-100)
   uint16_t getBatteryPercentage() const;

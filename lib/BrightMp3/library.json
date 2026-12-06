@@ -1,0 +1,13 @@
+{
+  "name": "BrightMp3",
+  "version": "1.0.0",
+  "description": "Minimal Helix MP3 decoder for the BrightOS ReadPico player",
+  "license": "GPL-3.0-or-later",
+  "build": {
+    "srcFilter": [
+      "+<AudioLogger.cpp>",
+      "+<AudioGeneratorMP3a.cpp>",
+      "+<libhelix-mp3/*.c>"
+    ]
+  }
+}

@@ -23,9 +23,12 @@ class I18n {
   Language getLanguage() const { return _language; }
   void setLanguage(Language lang);
   const char* getLanguageName(Language lang) const;
+  static Language languageFromCode(const char* code);
 
-  void saveSettings();
-  void loadSettings();
+  // True if this build can actually render `lang`. A language whose strings are
+  // compiled in but whose glyphs are not (e.g. ZH_CN in the non-CJK global
+  // build) would render as garbled boxes, so it is reported as unavailable.
+  static bool isLanguageAvailable(Language lang);
 
   // Get all unique characters used in a specific language
   // Returns a sorted string of unique characters
