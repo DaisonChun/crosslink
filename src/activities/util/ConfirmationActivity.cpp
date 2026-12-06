@@ -2,73 +2,122 @@
 
 #include <I18n.h>
 
-#include "../../components/UITheme.h"
+#include <algorithm>
+
 #include "HalDisplay.h"
+#include "components/UITheme.h"
 
 ConfirmationActivity::ConfirmationActivity(GfxRenderer& renderer, MappedInputManager& mappedInput,
-                                           const std::string& heading, const std::string& body)
-    : Activity("Confirmation", renderer, mappedInput), heading(heading), body(body) {}
+                                           const std::string& heading, const std::string& body,
+                                           const BodyPlacement bodyPlacement)
+    : Activity("Confirmation", renderer, mappedInput), heading(heading), body(body), bodyPlacement(bodyPlacement) {}
 
 void ConfirmationActivity::onEnter() {
+  if (!UITheme::getInstance().hasMainTabs()) {
+    Activity::onEnter();
+
+    // Both texts live inside the dialog: the heading as its caption and the
+    // subject (a book title) as the wrapping headline beneath it. No
+    // pre-truncation — the dialog wraps both to its own width.
+    const char* options[] = {I18N.get(StrId::STR_CANCEL), I18N.get(StrId::STR_CONFIRM)};
+    confirmPopup.show(heading.c_str(), body.c_str(), options, 2, 0, [this](int idx) {
+      ActivityResult res;
+      res.isCancelled = (idx != 1);
+      setResult(std::move(res));
+      finish();
+    });
+
+    requestUpdate(true);
+
+    return;
+  }
+
   Activity::onEnter();
 
-  lineHeight = renderer.getLineHeight(fontId);
-  const int maxWidth = renderer.getScreenWidth() - (margin * 2);
+  const int maxWidth = renderer.getScreenWidth() - (MARGIN * 2);
 
   if (!heading.empty()) {
-    safeHeading = renderer.truncatedText(fontId, heading.c_str(), maxWidth, EpdFontFamily::BOLD);
+    safeHeading = renderer.truncatedText(HEADING_FONT_ID, heading.c_str(), maxWidth, EpdFontFamily::BOLD);
   }
   if (!body.empty()) {
-    safeBody = renderer.truncatedText(fontId, body.c_str(), maxWidth, EpdFontFamily::REGULAR);
+    if (bodyPlacement == BodyPlacement::Page) {
+      auto lines = renderer.wrappedText(BODY_FONT_ID, body.c_str(), maxWidth, MAX_BODY_LINES, EpdFontFamily::REGULAR);
+      if (!lines.empty()) safeBody = std::move(lines[0]);
+      if (lines.size() > 1) safeBodySecondLine = std::move(lines[1]);
+    } else {
+      safeBody = renderer.truncatedText(BODY_FONT_ID, body.c_str(), maxWidth, EpdFontFamily::REGULAR);
+    }
   }
 
-  int totalHeight = 0;
-  if (!safeHeading.empty()) totalHeight += lineHeight;
-  if (!safeBody.empty()) totalHeight += lineHeight;
-  if (!safeHeading.empty() && !safeBody.empty()) totalHeight += spacing;
-
-  startY = (renderer.getScreenHeight() - totalHeight) / 2;
+  const char* options[] = {I18N.get(StrId::STR_CANCEL), I18N.get(StrId::STR_CONFIRM)};
+  const char* popupTitle = nullptr;
+  switch (bodyPlacement) {
+    case BodyPlacement::Page:
+      popupTitle = safeHeading.c_str();
+      break;
+    case BodyPlacement::PopupTitle:
+      popupTitle = safeBody.c_str();
+      break;
+  }
+  confirmPopup.show(popupTitle, options, 2, 0, [this](int idx) {
+    ActivityResult res;
+    res.isCancelled = (idx != 1);
+    setResult(std::move(res));
+    finish();
+  });
 
   requestUpdate(true);
 }
 
 void ConfirmationActivity::render(RenderLock&& lock) {
+  if (!UITheme::getInstance().hasMainTabs()) {
+    renderer.clearScreen();
+
+    if (confirmPopup.processRender(renderer, mappedInput)) return;
+
+    renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
+
+    return;
+  }
+
   renderer.clearScreen();
 
-  int currentY = startY;
-  LOG_DBG("CONF", "currentY: %d", currentY);
-  // Draw Heading
+  const int headingHeight = safeHeading.empty() ? 0 : renderer.getLineHeight(HEADING_FONT_ID);
+  const int bodyLineHeight = renderer.getLineHeight(BODY_FONT_ID);
+  const int bodyLines = safeBody.empty() ? 0 : (safeBodySecondLine.empty() ? 1 : 2);
+  const int textBlockHeight =
+      headingHeight + (headingHeight > 0 && bodyLines > 0 ? SPACING : 0) + bodyLines * bodyLineHeight;
+  int currentY = std::max(MARGIN, renderer.getScreenHeight() / 6 - textBlockHeight / 2);
   if (!safeHeading.empty()) {
-    renderer.drawCenteredText(fontId, currentY, safeHeading.c_str(), true, EpdFontFamily::BOLD);
-    currentY += lineHeight + spacing;
+    renderer.drawCenteredText(HEADING_FONT_ID, currentY, safeHeading.c_str(), true, EpdFontFamily::BOLD);
+    currentY += headingHeight + SPACING;
   }
 
-  // Draw Body
-  if (!safeBody.empty()) {
-    renderer.drawCenteredText(fontId, currentY, safeBody.c_str(), true, EpdFontFamily::REGULAR);
+  switch (bodyPlacement) {
+    case BodyPlacement::Page:
+      if (!safeBody.empty()) {
+        renderer.drawCenteredText(BODY_FONT_ID, currentY, safeBody.c_str(), true, EpdFontFamily::REGULAR);
+      }
+      if (!safeBodySecondLine.empty()) {
+        renderer.drawCenteredText(BODY_FONT_ID, currentY + bodyLineHeight, safeBodySecondLine.c_str(), true,
+                                  EpdFontFamily::REGULAR);
+      }
+      break;
+    case BodyPlacement::PopupTitle:
+      break;
   }
 
-  // Draw UI Elements
-  const auto labels = mappedInput.mapLabels("", "", I18N.get(StrId::STR_CANCEL), I18N.get(StrId::STR_CONFIRM));
-  GUI.drawButtonHints(renderer, labels.btn1, labels.btn2, labels.btn3, labels.btn4);
+  if (confirmPopup.processRender(renderer, mappedInput)) return;
 
   renderer.displayBuffer(HalDisplay::RefreshMode::FAST_REFRESH);
 }
 
 void ConfirmationActivity::loop() {
-  if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
-    ActivityResult res;
-    res.isCancelled = false;
-    setResult(std::move(res));
-    finish();
-    return;
-  }
+  if (confirmPopup.handleInput(mappedInput, [this] { requestUpdate(); })) return;
 
-  if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
-    ActivityResult res;
-    res.isCancelled = true;
-    setResult(std::move(res));
-    finish();
-    return;
-  }
+  // Popup dismissed without a selection (Back button or tap outside): cancel.
+  ActivityResult res;
+  res.isCancelled = true;
+  setResult(std::move(res));
+  finish();
 }

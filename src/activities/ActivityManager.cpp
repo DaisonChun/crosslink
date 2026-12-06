@@ -1,25 +1,94 @@
 #include "ActivityManager.h"
 
+#include <BoardConfig.h>
+#include <FontCacheManager.h>
+#include <FsHelpers.h>
+#include <HalDisplay.h>
+#include <HalGPIO.h>
 #include <HalPowerManager.h>
+#include <Memory.h>
+#include <VectorFontSupport.h>
 
+#include <algorithm>
+
+#include "CrossPointSettings.h"
+#include "OpdsServerStore.h"
+#include "apps/2048/Game2048Activity.h"
+#include "apps/AppsMenuActivity.h"
+#include "apps/airpage/AirPageActivity.h"
+#include "apps/ai/AiActivity.h"
+#include "apps/avatar/UglyAvatarActivity.h"
+#include "apps/buddy/BuddyActivity.h"
+#include "apps/calculator/CalculatorActivity.h"
+#include "apps/gallery/GalleryActivity.h"
+#include "apps/memo/MemoActivity.h"
+#include "apps/timetable/TimetableActivity.h"
+#include "apps/sokoban/SokobanGameActivity.h"
+#include "components/SubpageLayout.h"
+#ifdef ENABLE_CHINESE_VERSION
+#include "apps/chinese-chess/ChineseChessMenuActivity.h"
+#endif
+#ifdef ENABLE_CHINESE_VERSION
+#include "apps/weread/WeReadActivity.h"
+#endif
+#include "apps/gomoku/GomokuMenuActivity.h"
+#include "apps/minesweeper/MinesweeperMenuActivity.h"
+#include "apps/pixel-switch/PixelSwitchActivity.h"
+#include "apps/reading-stats/ReadingStatsActivity.h"
+#include "apps/reading-stats/ReadingStatsMenuActivity.h"
+#include "apps/standby/StandbyActivity.h"
+#include "apps/sudoku/SudokuMenuActivity.h"
+#include "apps/woodfish/WoodfishActivity.h"
 #include "boot_sleep/BootActivity.h"
 #include "boot_sleep/SleepActivity.h"
 #include "browser/OpdsBookBrowserActivity.h"
+#include "components/HeaderBackTapTarget.h"
 #include "home/CrashActivity.h"
 #include "home/FileBrowserActivity.h"
 #include "home/HomeActivity.h"
+#include "home/InxRecentActivity.h"
 #include "home/RecentBooksActivity.h"
+#include "library/LibraryListActivity.h"
 #include "network/CrossPointWebServerActivity.h"
+#include "network/UsbDriveActivity.h"
+#if FREEINK_DEVICE_READPICO && defined(BRIGHTOS_ENABLE_MP3_PLAYER)
+#include "player/MusicPlayerActivity.h"
+#endif
+#include "plugins/PluginCatalogActivity.h"
 #include "reader/ReaderActivity.h"
+#include "settings/OpdsServerListActivity.h"
 #include "settings/SettingsActivity.h"
+#include "util/FrontlightPanelActivity.h"
+#include "util/ConfirmationActivity.h"
 #include "util/FullScreenMessageActivity.h"
+#include "util/ImageViewerActivity.h"
+
+static portMUX_TYPE activityManagerSpinlock = portMUX_INITIALIZER_UNLOCKED;
+
+extern HalGPIO gpio;
 
 void ActivityManager::begin() {
-  xTaskCreate(&renderTaskTrampoline, "ActivityManagerRender",
-              8192,              // Stack size
-              this,              // Parameters
-              1,                 // Priority
-              &renderTaskHandle  // Task handle
+#if defined(configNUM_CORES) && configNUM_CORES > 1
+  constexpr BaseType_t renderTaskCore = 1;
+#else
+  constexpr BaseType_t renderTaskCore = 0;
+#endif
+#if CROSSPOINT_VECTOR_FONTS || FREEINK_DEVICE_EEGO_A4
+  // FreeType rasterization runs on this task, and the deepest observed chain
+  // is a glyph fault DURING LAYOUT: expat + parser + line-layout frames
+  // (~3.5KB on Xtensa) with the scan converter's FT_RENDER_POOL_SIZE (4KB)
+  // stack-resident band pool on top — a measured ~8KB peak that trips the
+  // canary on an 8KB stack. Vector-font boards all have PSRAM-class RAM.
+  constexpr uint32_t renderTaskStackBytes = 16384;
+#else
+  constexpr uint32_t renderTaskStackBytes = 8192;
+#endif
+  xTaskCreatePinnedToCore(&renderTaskTrampoline, "ActivityManagerRender",
+                          renderTaskStackBytes,  // Stack size
+                          this,                  // Parameters
+                          1,                     // Priority
+                          &renderTaskHandle,     // Task handle
+                          renderTaskCore  // Keep long renders/cover decodes off CPU 0's idle watchdog when available
   );
   assert(renderTaskHandle != nullptr && "Failed to create render task");
 }
@@ -30,21 +99,36 @@ void ActivityManager::renderTaskTrampoline(void* param) {
 }
 
 void ActivityManager::renderTaskLoop() {
+  auto waitTicks = portMAX_DELAY;
+  uint32_t idleGeneration = 0;
   while (true) {
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    // Acquire the lock before reading currentActivity to avoid a TOCTOU race
-    // where the main task deletes the activity between the null-check and render().
+    const bool foreground = ulTaskNotifyTake(pdTRUE, waitTicks) != 0;
+    // ponytail: one idle attempt per render, including cancellations and I/O
+    // failures; re-arm after quiet input only if measured cache hit rate needs it.
+    waitTicks = portMAX_DELAY;
     RenderLock lock;
-    if (currentActivity) {
-      HalPowerManager::Lock powerLock;  // Ensure we don't go into low-power mode while rendering
-      currentActivity->render(std::move(lock));
+    if (currentActivity && pendingAction.load() == PendingAction::None) {
+      HalPowerManager::Lock powerLock;
+      if (foreground) {
+        // Some renderers release the lock, so read activity-owned metadata
+        // before calling them. Input during the render also cancels its idle pass.
+        const auto delayMs = currentActivity->idleRenderDelayMs();
+        idleGeneration = idleRenderGeneration.load(std::memory_order_relaxed);
+        display.setInverted(SETTINGS.screenInverted != 0);
+        currentActivity->render(std::move(lock));
+        if (delayMs != 0) waitTicks = pdMS_TO_TICKS(delayMs);
+      } else if (!idleRenderCancelled(idleGeneration)) {
+        currentActivity->renderIdle(idleGeneration);
+      }
     }
-    // Notify any task blocked in requestUpdateAndWait() that the render is done.
+    // An idle timeout must never acknowledge requestUpdateAndWait(): its
+    // notification may have arrived while the idle callback was cancelling.
+    if (!foreground) continue;
     TaskHandle_t waiter = nullptr;
-    taskENTER_CRITICAL(nullptr);
+    taskENTER_CRITICAL(&activityManagerSpinlock);
     waiter = waitingTaskHandle;
     waitingTaskHandle = nullptr;
-    taskEXIT_CRITICAL(nullptr);
+    taskEXIT_CRITICAL(&activityManagerSpinlock);
     if (waiter) {
       xTaskNotify(waiter, 1, eIncrement);
     }
@@ -52,19 +136,67 @@ void ActivityManager::renderTaskLoop() {
 }
 
 void ActivityManager::loop() {
-  if (currentActivity) {
+  if (mappedInput.consumeSuppressedRelease()) return;
+
+  if (currentActivity && currentActivity->requiresExclusiveStorageLoop()) {
+    currentActivity->loop();
+    // An exclusive-storage activity must restart rather than navigate away:
+    // processing a pending action here could re-enable filesystem users while
+    // the USB host still owns the raw SD card.
+    if (requestedUpdate.exchange(false) && renderTaskHandle) {
+      xTaskNotify(renderTaskHandle, 1, eIncrement);
+    }
+    return;
+  }
+
+  if (currentActivity && pendingAction.load() == PendingAction::None) {
+    if (handleMainTabInput()) return;
+    if (!currentActivity->isHomeActivity() && mappedInput.wasHomeGesture()) {
+      if (currentActivity->handleHomeGesture()) {
+        return;
+      }
+      goHome();
+      return;
+    }
+
+    // Touch users can also open the global control center from the status bar.
+    bool statusBarTap = false;
+    if (mappedInput.hasTouch()) {
+      int tx = 0;
+      int ty = 0;
+      if (currentActivity->usesMainTabBar()) {
+        const Rect status = currentActivity->mainTabLayout().statusBar;
+        statusBarTap = mappedInput.wasScreenTapped(tx, ty) && tx >= status.x && tx < status.x + status.width &&
+                       ty >= status.y && ty < status.y + status.height;
+      } else if (currentActivity->name == "Home" || currentActivity->name == "FileBrowser" ||
+                 currentActivity->name == "Settings" || currentActivity->name == "NetworkModeSelection") {
+        statusBarTap =
+            mappedInput.wasScreenTapped(tx, ty) && ty >= 0 && ty < 44 && !HeaderBackTapTarget::contains(tx, ty);
+      }
+    }
+    if (currentActivity->name != "FrontlightPanel" && (statusBarTap || mappedInput.wasLightPanelGesture())) {
+      auto panel = makeUniqueNoThrow<FrontlightPanelActivity>(renderer, mappedInput);
+      if (!panel) {
+        LOG_ERR("ACT", "OOM: frontlight panel (%u bytes)", static_cast<unsigned>(sizeof(FrontlightPanelActivity)));
+        return;
+      }
+      pushActivity(std::move(panel));
+      return;
+    }
+
     // Note: do not hold a lock here, the loop() method must be responsible for acquire one if needed
     currentActivity->loop();
   }
 
-  while (pendingAction != PendingAction::None) {
-    if (pendingAction == PendingAction::Pop) {
+  while (pendingAction.load() != PendingAction::None) {
+    if (pendingAction.load() == PendingAction::Pop) {
+      if (RenderLock::peek()) break;
       RenderLock lock;
 
       if (!currentActivity) {
         // Should never happen in practice
         LOG_ERR("ACT", "Pop set but currentActivity is null; ignoring pop request");
-        pendingAction = PendingAction::None;
+        pendingAction.store(PendingAction::None);
         continue;
       }
 
@@ -72,7 +204,7 @@ void ActivityManager::loop() {
 
       // Destroy the current activity
       exitActivity(lock);
-      pendingAction = PendingAction::None;
+      pendingAction.store(PendingAction::None);
 
       if (stackActivities.empty()) {
         LOG_DBG("ACT", "No more activities on stack, going home");
@@ -96,7 +228,7 @@ void ActivityManager::loop() {
         }
 
         // Request an update to ensure the popped activity gets re-rendered
-        if (pendingAction == PendingAction::None) {
+        if (pendingAction.load() == PendingAction::None) {
           requestUpdate();
         }
 
@@ -106,9 +238,10 @@ void ActivityManager::loop() {
 
     } else if (pendingActivity) {
       // Current activity has requested a new activity to be launched
+      if (RenderLock::peek()) break;
       RenderLock lock;
 
-      if (pendingAction == PendingAction::Replace) {
+      if (pendingAction.load() == PendingAction::Replace) {
         // Destroy the current activity
         exitActivity(lock);
         // Clear the stack
@@ -116,13 +249,26 @@ void ActivityManager::loop() {
           stackActivities.back()->onExit();
           stackActivities.pop_back();
         }
-      } else if (pendingAction == PendingAction::Push) {
+      } else if (pendingAction.load() == PendingAction::Push) {
         // Move current activity to stack
         stackActivities.push_back(std::move(currentActivity));
+        // The parent's header back rect must not route taps on the pushed
+        // screen (which may draw no header of its own).
+        HeaderBackTapTarget::clear();
         LOG_DBG("ACT", "Pushed to activity stack, new size = %zu", stackActivities.size());
       }
-      pendingAction = PendingAction::None;
+      pendingAction.store(PendingAction::None);
       currentActivity = std::move(pendingActivity);
+
+      // Drop any one-shot tap/release edge events the outgoing activity already
+      // consumed this frame. The SDK's InputManager clears these in update(),
+      // but a pushActivity runs mid-frame; without this, the incoming activity
+      // re-reads the same tap and double-activates (observed crash with WeRead:
+      // the second activation hit WiFi/render-lock interleaving and tripped
+      // FreeRTOS xTaskPriorityDisinherit on the rendering mutex).
+#if !defined(SIMULATOR)
+      gpio.clearTouchTapEvent();
+#endif
 
       lock.unlock();  // onEnter may acquire its own lock
       currentActivity->onEnter();
@@ -132,8 +278,7 @@ void ActivityManager::loop() {
     }
   }
 
-  if (requestedUpdate) {
-    requestedUpdate = false;
+  if (pendingAction.load() == PendingAction::None && requestedUpdate.exchange(false)) {
     // Using direct notification to signal the render task to update
     // Increment counter so multiple rapid calls won't be lost
     if (renderTaskHandle) {
@@ -142,15 +287,122 @@ void ActivityManager::loop() {
   }
 }
 
+bool ActivityManager::handleMainTabInput() {
+  if (!currentActivity || !currentActivity->usesMainTabBar()) return false;
+
+  const MainTab currentTab = currentActivity->mainTab();
+  const Rect tabBar = currentActivity->mainTabLayout().tabBar;
+  const auto insideTabs = [&tabBar](const int x, const int y) {
+    return x >= tabBar.x && x < tabBar.x + tabBar.width && y >= tabBar.y && y < tabBar.y + tabBar.height;
+  };
+
+  int x = 0;
+  int y = 0;
+  if (mappedInput.wasScreenTapped(x, y)) {
+    if (insideTabs(x, y)) {
+      const MainTab target = MainTabs::fromX(x - tabBar.x, tabBar.width);
+      if (target != MainTab::None) {
+        mainTabFocus = MainTabFocus::Content;
+        if (target != currentTab)
+          goToMainTab(target);
+        else
+          requestUpdate();
+      }
+      return true;
+    }
+    if (mainTabFocus == MainTabFocus::Tabs) {
+      mainTabFocus = MainTabFocus::Content;
+      requestUpdate();
+    }
+    return false;
+  }
+
+  if (mainTabFocus == MainTabFocus::Tabs && mappedInput.wasScreenTouchDown(x, y) && !insideTabs(x, y)) {
+    mainTabFocus = MainTabFocus::Content;
+    requestUpdate();
+    return false;
+  }
+
+  if (mainTabEntryReleasePending) {
+    if (mappedInput.wasReleased(MappedInputManager::Button::Up) ||
+        mappedInput.wasReleased(MappedInputManager::Button::Down))
+      mainTabEntryReleasePending = false;
+    return true;
+  }
+
+  switch (mainTabFocus) {
+    case MainTabFocus::Tabs:
+      if (mappedInput.wasReleased(MappedInputManager::Button::Left)) {
+        goToMainTab(MainTabs::adjacent(currentTab, -1));
+        return true;
+      }
+      if (mappedInput.wasReleased(MappedInputManager::Button::Right)) {
+        goToMainTab(MainTabs::adjacent(currentTab, 1));
+        return true;
+      }
+      if (mappedInput.isPressed(MappedInputManager::Button::Left) ||
+          mappedInput.isPressed(MappedInputManager::Button::Right)) {
+        return true;
+      }
+
+      if (mappedInput.wasReleased(MappedInputManager::Button::Confirm)) {
+        mainTabFocus = MainTabFocus::Content;
+        requestUpdate();
+        return true;
+      }
+      if (mappedInput.isPressed(MappedInputManager::Button::Confirm)) return true;
+
+      if (mappedInput.wasPressed(MappedInputManager::Button::Down)) {
+        mainTabFocus = MainTabFocus::Content;
+        mainTabEntryReleasePending = true;
+        currentActivity->selectMainTabContentEdge(MainTabContentEdge::First);
+        requestUpdate();
+        return true;
+      }
+      if (mappedInput.wasPressed(MappedInputManager::Button::Up)) {
+        mainTabFocus = MainTabFocus::Content;
+        mainTabEntryReleasePending = true;
+        currentActivity->selectMainTabContentEdge(MainTabContentEdge::Last);
+        requestUpdate();
+        return true;
+      }
+
+      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+        const MainTab target = MainTabs::backTarget(currentTab);
+        if (target != MainTab::None)
+          goToMainTab(target);
+        else if (SETTINGS.standbyShortcutEnabled)
+          goToStandby();
+        return true;
+      }
+      return mappedInput.isPressed(MappedInputManager::Button::Back);
+
+    case MainTabFocus::Content:
+      if (!currentActivity->mainTabBackReturnsToTabs()) return false;
+      if (mappedInput.wasReleased(MappedInputManager::Button::Back)) {
+        mainTabFocus = MainTabFocus::Tabs;
+        requestUpdate();
+        return true;
+      }
+      return mappedInput.isPressed(MappedInputManager::Button::Back);
+  }
+  return false;
+}
+
 void ActivityManager::exitActivity(const RenderLock& lock) {
   // Note: lock must be held by the caller
   if (currentActivity) {
     currentActivity->onExit();
     currentActivity.reset();
   }
+  // The outgoing screen's header back button must not eat taps on the next
+  // screen; the next header draw re-records it.
+  HeaderBackTapTarget::clear();
 }
 
 void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
+  cancelIdleRender();
+  mappedInput.resetHomeButtonInput();
   // Note: no lock here, this is usually called by loop() and we may run into deadlock
   if (currentActivity) {
     // Defer launch if we're currently in an activity, to avoid deleting the current activity
@@ -164,44 +416,202 @@ void ActivityManager::replaceActivity(std::unique_ptr<Activity>&& newActivity) {
   }
 }
 
-void ActivityManager::goToFileTransfer() {
-  replaceActivity(std::make_unique<CrossPointWebServerActivity>(renderer, mappedInput));
+void ActivityManager::goToFileTransfer() { replaceActivityWith<CrossPointWebServerActivity>(); }
+
+void ActivityManager::goToJoinNetwork() {
+  // Post heap-defrag reboot: enter the web-server activity straight in Join
+  // Network mode (skips mode selection, does not reboot again).
+  replaceActivityWith<CrossPointWebServerActivity>(/*startInJoinNetwork=*/true);
 }
 
-void ActivityManager::goToSettings() { replaceActivity(std::make_unique<SettingsActivity>(renderer, mappedInput)); }
-
-void ActivityManager::goToFileBrowser(std::string path) {
-  replaceActivity(std::make_unique<FileBrowserActivity>(renderer, mappedInput, std::move(path)));
+void ActivityManager::goToUsbDrive() {
+#if FREEINK_CAP_USB_MSC
+  auto activity = makeUniqueNoThrow<UsbDriveActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: USB Drive activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
+#else
+  LOG_ERR("ACT", "USB Drive requested in a build without USB Drive capability");
+#endif
 }
 
-void ActivityManager::goToRecentBooks() {
-  replaceActivity(std::make_unique<RecentBooksActivity>(renderer, mappedInput));
+void ActivityManager::goToSettings() { replaceActivityWith<SettingsActivity>(); }
+
+void ActivityManager::goToUglyAvatar() { replaceActivityWith<UglyAvatarActivity>(); }
+
+void ActivityManager::goToFiles() { goToFileBrowser(); }
+
+void ActivityManager::goToGallery() { replaceActivityWith<GalleryActivity>(); }
+
+void ActivityManager::goToMemo() { replaceActivityWith<MemoActivity>(); }
+
+void ActivityManager::goToTimetable() { replaceActivityWith<TimetableActivity>(); }
+
+void ActivityManager::goToFileBrowser(std::string path) { replaceActivityWith<FileBrowserActivity>(std::move(path)); }
+
+void ActivityManager::goToRecentBooks() { replaceActivityWith<RecentBooksActivity>(); }
+
+void ActivityManager::goToInxRecent() { replaceActivityWith<InxRecentActivity>(); }
+
+void ActivityManager::goToMainTab(const MainTab tab) {
+  mainTabEntryReleasePending = false;
+  switch (tab) {
+    case MainTab::Recent:
+      goToInxRecent();
+      return;
+    case MainTab::Library:
+      goToFileBrowser();
+      return;
+    case MainTab::Settings:
+      goToSettings();
+      return;
+    case MainTab::Statistics:
+      goToReadingStats();
+      return;
+    case MainTab::Apps:
+      goToApps();
+      return;
+    case MainTab::None:
+      return;
+  }
+}
+
+void ActivityManager::goToLibrary() {
+  auto activity = makeUniqueNoThrow<LibraryListActivity>(renderer, mappedInput);
+  if (!activity) {
+    LOG_ERR("ACT", "OOM: library activity");
+    return;
+  }
+  replaceActivity(std::move(activity));
 }
 
 void ActivityManager::goToBrowser() {
-  replaceActivity(std::make_unique<OpdsBookBrowserActivity>(renderer, mappedInput));
+  const auto& servers = OPDS_STORE.getServers();
+  // Skip the server picker when there's only one server configured
+  if (servers.size() == 1) {
+    replaceActivityWith<OpdsBookBrowserActivity>(servers[0]);
+  } else {
+    replaceActivityWith<OpdsServerListActivity>(true);
+  }
 }
 
-void ActivityManager::goToReader(std::string path) {
-  replaceActivity(std::make_unique<ReaderActivity>(renderer, mappedInput, std::move(path)));
+void ActivityManager::goToPlugins(bool showOpds) {
+  replaceActivityWith<PluginCatalogActivity>(showOpds, /*rootMode=*/true);
 }
 
-void ActivityManager::goToSleep() {
-  replaceActivity(std::make_unique<SleepActivity>(renderer, mappedInput));
-  loop();  // Important: sleep screen must be rendered immediately, the caller will go to sleep right after this returns
+void ActivityManager::goToReader(std::string path, const bool allowFastInitialRefresh) {
+  if (path.empty()) {
+    goToFileBrowser("/");
+    return;
+  }
+  if (FsHelpers::hasBmpExtension(path) || FsHelpers::hasPngExtension(path)) {
+    replaceActivityWith<ImageViewerActivity>(std::move(path));
+    return;
+  }
+#if FREEINK_DEVICE_READPICO && defined(BRIGHTOS_ENABLE_MP3_PLAYER)
+  if (FsHelpers::checkFileExtension(path, ".mp3")) {
+    goToMusicPlayer(std::move(path));
+    return;
+  }
+#endif
+  auto activity = ReaderActivity::create(renderer, mappedInput, std::move(path), allowFastInitialRefresh);
+  if (activity) replaceActivity(std::move(activity));
 }
 
-void ActivityManager::goToBoot() { replaceActivity(std::make_unique<BootActivity>(renderer, mappedInput)); }
+void ActivityManager::goToMusicPlayer() { goToMusicPlayer({}); }
+
+void ActivityManager::goToMusicPlayer(std::string path) {
+#if FREEINK_DEVICE_READPICO && defined(BRIGHTOS_ENABLE_MP3_PLAYER)
+  replaceActivityWith<MusicPlayerActivity>(std::move(path));
+#else
+  (void)path;
+#endif
+}
+
+void ActivityManager::goToSleep(bool fromTimeout) {
+  if (replaceActivityWith<SleepActivity>(fromTimeout)) {
+    loop();  // The caller sleeps immediately after this returns, so render now.
+  }
+}
+
+void ActivityManager::goToBoot() { replaceActivityWith<BootActivity>(); }
+
+bool ActivityManager::goToPostOtaBoot(bool allowAutoPreload) {
+  return replaceActivityWith<BootActivity>(BootActivity::Mode::PostOta, allowAutoPreload);
+}
 
 void ActivityManager::goToFullScreenMessage(std::string message, EpdFontFamily::Style style) {
-  replaceActivity(std::make_unique<FullScreenMessageActivity>(renderer, mappedInput, std::move(message), style));
+  replaceActivityWith<FullScreenMessageActivity>(std::move(message), style);
 }
 
-void ActivityManager::goToCrashReport() { replaceActivity(std::make_unique<CrashActivity>(renderer, mappedInput)); }
+void ActivityManager::showTimetableReminder(std::string heading, std::string body) {
+  auto reminder = makeUniqueNoThrow<ConfirmationActivity>(renderer, mappedInput, heading, body);
+  if (!reminder) {
+    LOG_ERR("TABLE", "OOM allocating timetable reminder");
+    return;
+  }
+  pushActivity(std::move(reminder));
+}
 
-void ActivityManager::goHome() { replaceActivity(std::make_unique<HomeActivity>(renderer, mappedInput)); }
+void ActivityManager::goHome(const HomeMenuItem initialMenuItem) {
+  replaceActivityWith<HomeActivity>(initialMenuItem);
+}
+void ActivityManager::goToCrashReport() { replaceActivityWith<CrashActivity>(); }
+
+void ActivityManager::goToApps() { replaceActivityWith<AppsMenuActivity>(); }
+
+void ActivityManager::goToReadingStatsMenu() { replaceActivityWith<ReadingStatsMenuActivity>(); }
+
+void ActivityManager::goToReadingStats() { replaceActivityWith<ReadingStatsActivity>(true); }
+
+void ActivityManager::goToSudoku() { replaceActivityWith<SudokuMenuActivity>(); }
+
+void ActivityManager::goToSokoban() { replaceActivityWith<SokobanGameActivity>(); }
+
+void ActivityManager::goToGomoku() { replaceActivityWith<GomokuMenuActivity>(); }
+
+void ActivityManager::goToMinesweeper() { replaceActivityWith<MinesweeperMenuActivity>(); }
+
+void ActivityManager::goToPixelSwitch() { replaceActivityWith<PixelSwitchActivity>(); }
+
+void ActivityManager::goToCalculator() { replaceActivityWith<CalculatorActivity>(); }
+
+void ActivityManager::goToWoodfish() { replaceActivityWith<WoodfishActivity>(); }
+
+void ActivityManager::goToGame2048() { replaceActivityWith<Game2048Activity>(); }
+
+void ActivityManager::goToAirPage() { replaceActivityWith<AirPageActivity>(); }
+
+void ActivityManager::goToBuddy() { replaceActivityWith<BuddyActivity>(); }
+
+void ActivityManager::goToStandby() { replaceActivityWith<StandbyActivity>(StandbyActivity::InitialFace::Clock); }
+
+void ActivityManager::goToFlipCalendar() {
+  replaceActivityWith<StandbyActivity>(StandbyActivity::InitialFace::Calendar);
+}
+
+void ActivityManager::goToAi() {
+  auto ai = makeUniqueNoThrow<AiActivity>(renderer, mappedInput);
+  if (!ai) {
+    LOG_ERR("AI", "OOM allocating AI activity");
+    return;
+  }
+  pushActivity(std::move(ai));
+}
+
+#ifdef ENABLE_CHINESE_VERSION
+void ActivityManager::goToChineseChess() { replaceActivityWith<ChineseChessMenuActivity>(); }
+#endif
+
+#ifdef ENABLE_CHINESE_VERSION
+void ActivityManager::goToWeRead() { replaceActivityWith<WeReadActivity>(); }
+#endif
 
 void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
+  cancelIdleRender();
+  mappedInput.resetHomeButtonInput();
   if (pendingActivity) {
     // Should never happen in practice
     LOG_ERR("ACT", "pendingActivity while pushActivity is not expected");
@@ -212,6 +622,8 @@ void ActivityManager::pushActivity(std::unique_ptr<Activity>&& activity) {
 }
 
 void ActivityManager::popActivity() {
+  cancelIdleRender();
+  mappedInput.resetHomeButtonInput();
   if (pendingActivity) {
     // Should never happen in practice
     LOG_ERR("ACT", "pendingActivity while popActivity is not expected");
@@ -222,11 +634,50 @@ void ActivityManager::popActivity() {
 
 bool ActivityManager::preventAutoSleep() const { return currentActivity && currentActivity->preventAutoSleep(); }
 
-bool ActivityManager::isReaderActivity() const { return currentActivity && currentActivity->isReaderActivity(); }
+bool ActivityManager::requiresExclusiveStorageLoop() const {
+  return currentActivity && currentActivity->requiresExclusiveStorageLoop();
+}
+
+bool ActivityManager::isReaderActivity() const {
+  return std::any_of(stackActivities.begin(), stackActivities.end(),
+                     [](const auto& activity) { return activity->isReaderActivity(); }) ||
+         (currentActivity && currentActivity->isReaderActivity());
+}
+
+bool ActivityManager::keepsBluetoothAlive() const {
+  return std::any_of(stackActivities.begin(), stackActivities.end(),
+                     [](const auto& activity) { return activity->keepsBluetoothAlive(); }) ||
+         (currentActivity && currentActivity->keepsBluetoothAlive());
+}
+
+bool ActivityManager::deferBluetoothStart() const {
+  return std::any_of(stackActivities.begin(), stackActivities.end(),
+                     [](const auto& activity) { return activity->deferBluetoothStart(); }) ||
+         (currentActivity && currentActivity->deferBluetoothStart());
+}
+
+bool ActivityManager::handleForcedRefresh() {
+  cancelIdleRender();
+  return currentActivity && currentActivity->handleForcedRefresh();
+}
 
 bool ActivityManager::skipLoopDelay() const { return currentActivity && currentActivity->skipLoopDelay(); }
 
+ScreenshotInfo ActivityManager::getScreenshotInfo() const {
+  if (currentActivity) {
+    return currentActivity->getScreenshotInfo();
+  }
+  return {};
+}
+
+void ActivityManager::prepareForSleep() {
+  RenderLock lock;
+  for (const auto& activity : stackActivities) activity->prepareForSleep();
+  if (currentActivity) currentActivity->prepareForSleep();
+}
+
 void ActivityManager::requestUpdate(bool immediate) {
+  cancelIdleRender();
   if (immediate) {
     if (renderTaskHandle) {
       xTaskNotify(renderTaskHandle, 1, eIncrement);
@@ -238,21 +689,21 @@ void ActivityManager::requestUpdate(bool immediate) {
   }
 }
 void ActivityManager::requestUpdateAndWait() {
+  cancelIdleRender();
   if (!renderTaskHandle) {
     return;
   }
 
   // Atomic section to perform checks
-  taskENTER_CRITICAL(nullptr);
+  taskENTER_CRITICAL(&activityManagerSpinlock);
   auto currTaskHandler = xTaskGetCurrentTaskHandle();
-  auto mutexHolder = xSemaphoreGetMutexHolder(renderingMutex);
+  bool holdingRenderLock = (xSemaphoreGetMutexHolder(renderingMutex) == currTaskHandler);
   bool isRenderTask = (currTaskHandler == renderTaskHandle);
   bool alreadyWaiting = (waitingTaskHandle != nullptr);
-  bool holdingRenderLock = (mutexHolder == currTaskHandler);
   if (!alreadyWaiting && !isRenderTask && !holdingRenderLock) {
     waitingTaskHandle = currTaskHandler;
   }
-  taskEXIT_CRITICAL(nullptr);
+  taskEXIT_CRITICAL(&activityManagerSpinlock);
 
   // Render task cannot call requestUpdateAndWait() or it will cause a deadlock
   assert(!isRenderTask && "Render task cannot call requestUpdateAndWait()");
@@ -269,15 +720,12 @@ void ActivityManager::requestUpdateAndWait() {
 
 // RenderLock
 
-RenderLock::RenderLock() {
-  xSemaphoreTake(activityManager.renderingMutex, portMAX_DELAY);
-  isLocked = true;
+RenderLock::RenderLock(Mode mode) {
+  isLocked = xSemaphoreTake(activityManager.renderingMutex, mode == Mode::Try ? 0 : portMAX_DELAY) == pdTRUE;
+  assert((mode == Mode::Try || isLocked) && "Blocking render lock acquisition failed");
 }
 
-RenderLock::RenderLock([[maybe_unused]] Activity&) {
-  xSemaphoreTake(activityManager.renderingMutex, portMAX_DELAY);
-  isLocked = true;
-}
+RenderLock::RenderLock(Activity&) : RenderLock(Mode::Blocking) {}
 
 RenderLock::~RenderLock() {
   if (isLocked) {

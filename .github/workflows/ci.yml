@@ -2,13 +2,26 @@ name: CI (build)
 
 on:
   push:
-    branches: [master]
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_HTTP_RETRIES: 10
+
 jobs:
+  select_runner:
+    uses: ./.github/workflows/select-build-runner.yml
+    secrets:
+      runner_status_token: ${{ secrets.H2O_RUNNER_TOKEN }}
+
   clang-format:
     runs-on: ubuntu-latest
     steps:
@@ -34,8 +47,12 @@ jobs:
           git diff --exit-code || (echo "Please run 'bin/clang-format-fix' to fix formatting issues" && exit 1)
 
   cppcheck:
-    runs-on: ubuntu-latest
+    # PlatformIO's bundled checker requires libpcre3, absent from Ubuntu 26.04.
+    runs-on: ubuntu-24.04
     steps:
+      - name: Isolate PlatformIO toolchains
+        run: echo "PLATFORMIO_CORE_DIR=$RUNNER_TEMP/.platformio-$GITHUB_RUN_ID-$GITHUB_JOB" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           submodules: recursive
@@ -51,14 +68,47 @@ jobs:
           enable-cache: false
 
       - name: Install PlatformIO Core
-        run: uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+        run: uv pip install --system -U pioarduino==6.2.0
+
+      - name: Prepare platform tools
+        run: python scripts/patch_pioarduino_cache.py --prepare-platform
+
+      - name: Cache PlatformIO packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLATFORMIO_CORE_DIR }}/.cache
+          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini', 'scripts/patch_pioarduino_cache.py') }}
+          restore-keys: pio-cache-${{ runner.os }}-
+
+      - name: Install cppcheck runtime dependency
+        run: |
+          # pioarduino's checker requires libpcre.so.3; verify a pinned archive if apt lacks it.
+          sudo apt-get update
+          if ! sudo apt-get install -y --no-install-recommends libpcre3; then
+            pcre_tmp=$(mktemp -d "${RUNNER_TEMP:?}/crossmux-pcre.XXXXXX")
+            trap 'rm -rf -- "$pcre_tmp"' EXIT
+            pcre_pkg="libpcre3_8.39-13ubuntu0.22.04.1_amd64.deb"
+            pcre_sha="0d1eb051047eb0c637c893f618f45e1d419863bfa3bc821897ee05ad418ba22e"
+            wget -q -O "$pcre_tmp/$pcre_pkg" "https://security.ubuntu.com/ubuntu/pool/main/p/pcre3/$pcre_pkg"
+            printf '%s  %s\n' "$pcre_sha" "$pcre_tmp/$pcre_pkg" | sha256sum -c -
+            sudo dpkg -i "$pcre_tmp/$pcre_pkg"
+          fi
 
       - name: Run cppcheck
         run: pio check --fail-on-defect low --fail-on-defect medium --fail-on-defect high
 
-  build:
-    runs-on: ubuntu-latest
+  build-default:
+    name: Build X4 and X4 Pro
+    needs: select_runner
+    runs-on: ${{ fromJSON(needs.select_runner.outputs['runs-on']) }}
     steps:
+      - name: Isolate PlatformIO toolchains
+        run: echo "PLATFORMIO_CORE_DIR=$RUNNER_TEMP/.platformio-$GITHUB_RUN_ID-$GITHUB_JOB" >> "$GITHUB_ENV"
+
+      - name: Use runner temporary directory
+        # Avoid the self-hosted runner's shared /tmp tmpfs.
+        run: echo "TMPDIR=$RUNNER_TEMP" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           submodules: recursive
@@ -74,25 +124,34 @@ jobs:
           enable-cache: false
 
       - name: Install PlatformIO Core
-        run: uv pip install --system -U https://github.com/pioarduino/platformio-core/archive/refs/tags/v6.1.19.zip
+        run: uv pip install --system -U pioarduino==6.2.0
 
-      - name: Build CrossPoint
+      - name: Prepare platform tools
+        run: python scripts/patch_pioarduino_cache.py --prepare-platform
+
+      - name: Cache PlatformIO packages
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.PLATFORMIO_CORE_DIR }}/.cache
+          key: pio-cache-${{ runner.os }}-${{ hashFiles('platformio.ini', 'scripts/patch_pioarduino_cache.py') }}
+          restore-keys: pio-cache-${{ runner.os }}-
+
+      - name: Build X4 and X4 Pro firmware
+        # Keep both envs in one invocation so the S3 toolchain install cannot
+        # invalidate and remove the default firmware before artifact upload.
         run: |
           set -euo pipefail
-          pio run | tee pio.log
+          pio run -e default -e x4pro | tee pio.log
 
       - name: Extract firmware stats
-
         run: |
           set -euo pipefail
-          ram_line="$(grep -E "RAM:\\s" -m1 pio.log || true)"
-          flash_line="$(grep -E "Flash:\\s" -m1 pio.log || true)"
-          echo "ram_line=${ram_line}" >> "$GITHUB_OUTPUT"
-          echo "flash_line=${flash_line}" >> "$GITHUB_OUTPUT"
           {
-            echo "## Firmware build stats"
-            if [ -n "$ram_line" ]; then echo "- ${ram_line}"; else echo "- RAM: not found"; fi
-            if [ -n "$flash_line" ]; then echo "- ${flash_line}"; else echo "- Flash: not found"; fi
+            echo "## X4 and X4 Pro firmware build stats"
+            echo '```text'
+            grep -E '^Processing |RAM:\\s|Flash:\\s' pio.log || true
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload firmware.bin artifact
@@ -102,14 +161,53 @@ jobs:
           path: .pio/build/default/firmware.bin
           if-no-files-found: error
 
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build zlib1g-dev libcurl4-openssl-dev libssl-dev libsdl2-dev
+
+      - name: Cache googletest source
+        uses: actions/cache@v4
+        with:
+          path: build/test/_deps/googletest-src
+          key: ${{ runner.os }}-googletest-${{ hashFiles('test/CMakeLists.txt') }}
+
+      - name: Configure
+        run: cmake -S test -B build/test -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build/test
+
+      - name: Run tests
+        run: ctest --test-dir build/test --output-on-failure -j
+
+      - name: Run FreeInk SDK host tests
+        run: |
+          bash freeink-sdk/libs/book/FreeInkBook/test/host/run.sh
+          bash freeink-sdk/libs/ui/FreeInkUI/test/host/run.sh
+          python3 freeink-sdk/libs/display/EpdiyLcd/test/host/test_transactions.py
+
+      - name: Run hardware packaging tests
+        run: python3 -m unittest discover -v -s scripts/tests
+
   # This job is used as the PR required actions check, allows for changes to other steps in the future without breaking
   # PR requirements.
   test-status:
     name: Test Status
     needs:
-      - build
+      - build-default
       - clang-format
       - cppcheck
+      - select_runner
+      - unit-tests
     if: always()
     runs-on: ubuntu-latest
     steps:

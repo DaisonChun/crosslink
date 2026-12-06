@@ -1,10 +1,11 @@
 # Troubleshooting
 
-This document show most common issues and possible solutions while using the device features.
+This document shows common issues and possible solutions while using the device features.
 
 - [Troubleshooting](#troubleshooting)
     - [Cannot See the Device on the Network](#cannot-see-the-device-on-the-network)
     - [Connection Drops or Times Out](#connection-drops-or-times-out)
+    - [Large File List Stalls](#large-file-list-stalls)
     - [Upload Fails](#upload-fails)
     - [Saved Password Not Working](#saved-password-not-working)
 
@@ -14,25 +15,48 @@ This document show most common issues and possible solutions while using the dev
 
 **Solutions:**
 
-1. Verify both devices are on the **same WiFi network**
-   - Check your computer/phone WiFi settings
-   - Confirm the CrossPoint Reader shows "Connected" status
+1. Verify both devices are on the correct network
+   - Check your computer/phone Wi-Fi settings
+   - In **Join Network** mode, your computer/phone and CrossPoint Reader must be on the same Wi-Fi network
+   - In **Create Hotspot** mode, your computer/phone must be connected to the `CrossPoint-Reader` hotspot
 2. Double-check the IP address
    - Make sure you typed it correctly
    - Include `http://` at the beginning
+   - Try the displayed IP address if `http://crosspoint.local/` does not resolve
 3. Try disabling VPN if you're using one
-4. Some networks have "client isolation" enabled - check with your network administrator
+4. Some networks have "client isolation" enabled - use Create Hotspot mode or check with your network administrator
 
 ### Connection Drops or Times Out
 
-**Problem:** WiFi connection is unstable
+**Problem:** Wi-Fi connection is unstable
 
 **Solutions:**
 
-1. Move closer to the WiFi router
+1. Move closer to the Wi-Fi router, or use Create Hotspot mode for a direct connection
 2. Check signal strength on the device (should be at least `||` or better)
 3. Avoid interference from other devices
-4. Try a different WiFi network if available
+4. Try a different Wi-Fi network if available
+
+### Large File List Stalls
+
+**Problem:** The file manager remains loading, disconnects, or the device
+restarts when the SD card contains hundreds of entries.
+
+**Checks:**
+
+1. Keep a serial monitor open and look for a task-watchdog banner, panic, or an
+   unexpected boot sequence. Record the current free heap and largest
+   allocatable block before and after repeated requests.
+2. In the browser Network panel, confirm `/api/status` completes before
+   `/api/files` begins. Inspect the `/api/files` status and whether its chunked
+   response finishes.
+3. Repeat with a small directory and a 200--500 entry directory. A valid
+   response must parse as one JSON array, including empty directories.
+4. To diagnose a slow client, pause reading an HTTP response for more than ten
+   seconds. A compressed page response may be aborted, but the device should
+   remain running and accept a later request.
+5. If `/api/files` returns HTTP `503`, restart network mode and inspect the
+   startup log for failure to reserve the 1400-byte file-list buffer.
 
 ### Upload Fails
 
@@ -40,10 +64,11 @@ This document show most common issues and possible solutions while using the dev
 
 **Solutions:**
 
-1. Ensure the file is a valid `.epub` file
-2. Check that the SD card has enough free space
+1. Check that the SD card has enough free space
+2. Check that the filename is valid for the SD card filesystem
 3. Try uploading a smaller file first to test
 4. Refresh the browser page and try again
+5. If WebSocket upload fails repeatedly, refresh the page and retry with the HTTP fallback path
 
 ### Saved Password Not Working
 

@@ -3,351 +3,371 @@
 #include <ArduinoJson.h>
 #include <HalStorage.h>
 #include <Logging.h>
-#include <ObfuscationUtils.h>
+#include <Memory.h>
 
 #include <cstring>
 #include <string>
+#include <utility>
 
-#include "CrossPointSettings.h"
-#include "CrossPointState.h"
-#include "KOReaderCredentialStore.h"
-#include "RecentBooksStore.h"
-#include "SettingsList.h"
-#include "WifiCredentialStore.h"
+#include "AchievementsStore.h"
+#include "ReadingStatsStore.h"
+#include "util/BookIdentity.h"
 
-// Convert legacy settings.
-void applyLegacyStatusBarSettings(CrossPointSettings& settings) {
-  switch (static_cast<CrossPointSettings::STATUS_BAR_MODE>(settings.statusBar)) {
-    case CrossPointSettings::NONE:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::HIDE_TITLE;
-      settings.statusBarBattery = 0;
-      break;
-    case CrossPointSettings::NO_PROGRESS:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::BOOK_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::BOOK_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::ONLY_BOOK_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 0;
-      settings.statusBarProgressBar = CrossPointSettings::BOOK_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::HIDE_TITLE;
-      settings.statusBarBattery = 0;
-      break;
-    case CrossPointSettings::CHAPTER_PROGRESS_BAR:
-      settings.statusBarChapterPageCount = 0;
-      settings.statusBarBookProgressPercentage = 1;
-      settings.statusBarProgressBar = CrossPointSettings::CHAPTER_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
-    case CrossPointSettings::FULL:
-    default:
-      settings.statusBarChapterPageCount = 1;
-      settings.statusBarBookProgressPercentage = 1;
-      settings.statusBarProgressBar = CrossPointSettings::HIDE_PROGRESS;
-      settings.statusBarTitle = CrossPointSettings::CHAPTER_TITLE;
-      settings.statusBarBattery = 1;
-      break;
+namespace {
+
+// Atomic JSON write: serialize (streamed) to "<path>.tmp", then rename over the
+// target so a power loss mid-write never corrupts the existing file. Streaming
+// keeps peak heap bounded for large analytics documents.
+bool saveJsonDocumentToFile(const char* moduleName, const char* path, const JsonDocument& doc) {
+  if (!path || *path == '\0') {
+    LOG_ERR(moduleName, "Missing JSON path for write");
+    return false;
   }
-}
-
-// ---- CrossPointState ----
-
-bool JsonSettingsIO::saveState(const CrossPointState& s, const char* path) {
-  JsonDocument doc;
-  doc["openEpubPath"] = s.openEpubPath;
-  JsonArray recentArr = doc["recentSleepImages"].to<JsonArray>();
-  for (int i = 0; i < CrossPointState::SLEEP_RECENT_COUNT; i++) recentArr.add(s.recentSleepImages[i]);
-  doc["recentSleepPos"] = s.recentSleepPos;
-  doc["recentSleepFill"] = s.recentSleepFill;
-  doc["readerActivityLoadCount"] = s.readerActivityLoadCount;
-  doc["lastSleepFromReader"] = s.lastSleepFromReader;
-
-  String json;
-  serializeJson(doc, json);
-  return Storage.writeFile(path, json);
-}
-
-bool JsonSettingsIO::loadState(CrossPointState& s, const char* json) {
-  JsonDocument doc;
-  auto error = deserializeJson(doc, json);
-  if (error) {
-    LOG_ERR("CPS", "JSON parse error: %s", error.c_str());
+  if (doc.overflowed()) {
+    LOG_ERR(moduleName, "Insufficient heap for JSON document");
     return false;
   }
 
-  s.openEpubPath = doc["openEpubPath"] | std::string("");
-  memset(s.recentSleepImages, 0, sizeof(s.recentSleepImages));
-  JsonArrayConst recentArr = doc["recentSleepImages"];
-  const int actualCount = recentArr.isNull() ? 0
-                                             : std::min(static_cast<int>(recentArr.size()),
-                                                        static_cast<int>(CrossPointState::SLEEP_RECENT_COUNT));
-  for (int i = 0; i < actualCount; i++) s.recentSleepImages[i] = recentArr[i] | static_cast<uint16_t>(0);
-  s.recentSleepPos = doc["recentSleepPos"] | static_cast<uint8_t>(0);
-  if (s.recentSleepPos >= CrossPointState::SLEEP_RECENT_COUNT)
-    s.recentSleepPos = actualCount > 0 ? s.recentSleepPos % CrossPointState::SLEEP_RECENT_COUNT : 0;
-  s.recentSleepFill = doc["recentSleepFill"] | static_cast<uint8_t>(0);
-  s.recentSleepFill = static_cast<uint8_t>(std::min(static_cast<int>(s.recentSleepFill), actualCount));
-  // Migrate legacy single-image field from old state.json (pre-recency-buffer).
-  // Only seeds the buffer if the new buffer is empty (fresh migration, not a resave).
-  if (s.recentSleepFill == 0 && !doc["lastSleepImage"].isNull()) {
-    const uint8_t legacy = doc["lastSleepImage"] | static_cast<uint8_t>(UINT8_MAX);
-    if (legacy != UINT8_MAX) s.pushRecentSleep(static_cast<uint16_t>(legacy));
+  const size_t pathLength = strlen(path);
+  const size_t tempPathSize = pathLength + sizeof(".tmp");
+  // Export paths are variable-length, so use one fallible exact-size buffer instead of fixed stack storage.
+  auto tempPath = makeUniqueNoThrow<char[]>(tempPathSize);
+  if (!tempPath) {
+    LOG_ERR(moduleName, "OOM allocating JSON temp path (%zu bytes)", tempPathSize);
+    return false;
   }
-  s.readerActivityLoadCount = doc["readerActivityLoadCount"] | static_cast<uint8_t>(0);
-  s.lastSleepFromReader = doc["lastSleepFromReader"] | false;
-  return true;
-}
+  memcpy(tempPath.get(), path, pathLength);
+  memcpy(tempPath.get() + pathLength, ".tmp", sizeof(".tmp"));
 
-// ---- CrossPointSettings ----
+  if (Storage.exists(tempPath.get())) {
+    Storage.remove(tempPath.get());
+  }
 
-bool JsonSettingsIO::saveSettings(const CrossPointSettings& s, const char* path) {
-  JsonDocument doc;
-
-  for (const auto& info : getSettingsList()) {
-    if (!info.key) continue;
-    // Dynamic entries (KOReader etc.) are stored in their own files — skip.
-    if (!info.valuePtr && !info.stringOffset) continue;
-
-    if (info.stringOffset) {
-      const char* strPtr = (const char*)&s + info.stringOffset;
-      if (info.obfuscated) {
-        doc[std::string(info.key) + "_obf"] = obfuscation::obfuscateToBase64(strPtr);
-      } else {
-        doc[info.key] = strPtr;
-      }
-    } else {
-      doc[info.key] = s.*(info.valuePtr);
+  size_t written = 0;
+  {
+    HalFile file;
+    if (!Storage.openFileForWrite(moduleName, tempPath.get(), file)) {
+      LOG_ERR(moduleName, "Could not open JSON file for write: %s", tempPath.get());
+      return false;
     }
+
+    written = serializeJson(doc, file);
+    file.flush();
   }
-
-  // Front button remap — managed by RemapFrontButtons sub-activity, not in SettingsList.
-  doc["frontButtonBack"] = s.frontButtonBack;
-  doc["frontButtonConfirm"] = s.frontButtonConfirm;
-  doc["frontButtonLeft"] = s.frontButtonLeft;
-  doc["frontButtonRight"] = s.frontButtonRight;
-
-  String json;
-  serializeJson(doc, json);
-  return Storage.writeFile(path, json);
-}
-
-bool JsonSettingsIO::loadSettings(CrossPointSettings& s, const char* json, bool* needsResave) {
-  if (needsResave) *needsResave = false;
-  JsonDocument doc;
-  auto error = deserializeJson(doc, json);
-  if (error) {
-    LOG_ERR("CPS", "JSON parse error: %s", error.c_str());
+  if (written == 0) {
+    Storage.remove(tempPath.get());
+    LOG_ERR(moduleName, "serializeJson wrote 0 bytes for %s", path);
     return false;
   }
 
-  auto clamp = [](uint8_t val, uint8_t maxVal, uint8_t def) -> uint8_t { return val < maxVal ? val : def; };
-
-  // Legacy migration: if statusBarChapterPageCount is absent this is a pre-refactor settings file.
-  // Populate s with migrated values now so the generic loop below picks them up as defaults and clamps them.
-  if (doc["statusBarChapterPageCount"].isNull()) {
-    applyLegacyStatusBarSettings(s);
+  if (Storage.exists(path) && !Storage.remove(path)) {
+    Storage.remove(tempPath.get());
+    LOG_ERR(moduleName, "Could not remove JSON file before replace: %s", path);
+    return false;
   }
 
-  for (const auto& info : getSettingsList()) {
-    if (!info.key) continue;
-    // Dynamic entries (KOReader etc.) are stored in their own files — skip.
-    if (!info.valuePtr && !info.stringOffset) continue;
-
-    if (info.stringOffset) {
-      const char* strPtr = (const char*)&s + info.stringOffset;
-      const std::string fieldDefault = strPtr;  // current buffer = struct-initializer default
-      std::string val;
-      if (info.obfuscated) {
-        bool ok = false;
-        val = obfuscation::deobfuscateFromBase64(doc[std::string(info.key) + "_obf"] | "", &ok);
-        if (!ok || val.empty()) {
-          val = doc[info.key] | fieldDefault;
-          if (val != fieldDefault && needsResave) *needsResave = true;
-        }
-      } else {
-        val = doc[info.key] | fieldDefault;
-      }
-      char* destPtr = (char*)&s + info.stringOffset;
-      if (info.stringMaxLen == 0) {
-        LOG_ERR("CPS", "Misconfigured SettingInfo: stringMaxLen is 0 for key '%s'", info.key);
-        destPtr[0] = '\0';
-        if (needsResave) *needsResave = true;
-        continue;
-      }
-      strncpy(destPtr, val.c_str(), info.stringMaxLen - 1);
-      destPtr[info.stringMaxLen - 1] = '\0';
-    } else {
-      const uint8_t fieldDefault = s.*(info.valuePtr);  // struct-initializer default, read before we overwrite it
-      uint8_t v = doc[info.key] | fieldDefault;
-      if (info.type == SettingType::ENUM) {
-        v = clamp(v, (uint8_t)info.enumValues.size(), fieldDefault);
-      } else if (info.type == SettingType::TOGGLE) {
-        v = clamp(v, (uint8_t)2, fieldDefault);
-      } else if (info.type == SettingType::VALUE) {
-        if (v < info.valueRange.min)
-          v = info.valueRange.min;
-        else if (v > info.valueRange.max)
-          v = info.valueRange.max;
-      }
-      s.*(info.valuePtr) = v;
-    }
+  if (!Storage.rename(tempPath.get(), path)) {
+    Storage.remove(tempPath.get());
+    LOG_ERR(moduleName, "Could not rename JSON temp file to final path: %s", path);
+    return false;
   }
-
-  // Front button remap — managed by RemapFrontButtons sub-activity, not in SettingsList.
-  using S = CrossPointSettings;
-  s.frontButtonBack =
-      clamp(doc["frontButtonBack"] | (uint8_t)S::FRONT_HW_BACK, S::FRONT_BUTTON_HARDWARE_COUNT, S::FRONT_HW_BACK);
-  s.frontButtonConfirm = clamp(doc["frontButtonConfirm"] | (uint8_t)S::FRONT_HW_CONFIRM, S::FRONT_BUTTON_HARDWARE_COUNT,
-                               S::FRONT_HW_CONFIRM);
-  s.frontButtonLeft =
-      clamp(doc["frontButtonLeft"] | (uint8_t)S::FRONT_HW_LEFT, S::FRONT_BUTTON_HARDWARE_COUNT, S::FRONT_HW_LEFT);
-  s.frontButtonRight =
-      clamp(doc["frontButtonRight"] | (uint8_t)S::FRONT_HW_RIGHT, S::FRONT_BUTTON_HARDWARE_COUNT, S::FRONT_HW_RIGHT);
-  CrossPointSettings::validateFrontButtonMapping(s);
-
-  LOG_DBG("CPS", "Settings loaded from file");
 
   return true;
 }
 
-// ---- KOReaderCredentialStore ----
+}  // namespace
 
-bool JsonSettingsIO::saveKOReader(const KOReaderCredentialStore& store, const char* path) {
+// ---- ReadingStatsStore ----
+// reading_stats.json, format version 6. Written atomically (temp + rename) and
+// parsed via a streamed HalFileStream so large histories don't double peak heap.
+
+bool JsonSettingsIO::saveReadingStats(const ReadingStatsStore& store, const char* path) {
   JsonDocument doc;
-  doc["username"] = store.getUsername();
-  doc["password_obf"] = obfuscation::obfuscateToBase64(store.getPassword());
-  doc["serverUrl"] = store.getServerUrl();
-  doc["matchMethod"] = static_cast<uint8_t>(store.getMatchMethod());
+  doc["formatVersion"] = 6;
 
-  String json;
-  serializeJson(doc, json);
-  return Storage.writeFile(path, json);
-}
-
-bool JsonSettingsIO::loadKOReader(KOReaderCredentialStore& store, const char* json, bool* needsResave) {
-  if (needsResave) *needsResave = false;
-  JsonDocument doc;
-  auto error = deserializeJson(doc, json);
-  if (error) {
-    LOG_ERR("KRS", "JSON parse error: %s", error.c_str());
-    return false;
+  JsonArray days = doc["readingDays"].to<JsonArray>();
+  for (const auto& day : store.getReadingDays()) {
+    JsonObject dayObj = days.add<JsonObject>();
+    dayObj["dayOrdinal"] = day.dayOrdinal;
+    dayObj["readingMs"] = day.readingMs;
   }
 
-  store.username = doc["username"] | std::string("");
-  bool ok = false;
-  store.password = obfuscation::deobfuscateFromBase64(doc["password_obf"] | "", &ok);
-  if (!ok || store.password.empty()) {
-    store.password = doc["password"] | std::string("");
-    if (!store.password.empty() && needsResave) *needsResave = true;
-  }
-  store.serverUrl = doc["serverUrl"] | std::string("");
-  uint8_t method = doc["matchMethod"] | (uint8_t)0;
-  store.matchMethod = static_cast<DocumentMatchMethod>(method);
-
-  LOG_DBG("KRS", "Loaded KOReader credentials for user: %s", store.username.c_str());
-  return true;
-}
-
-// ---- WifiCredentialStore ----
-
-bool JsonSettingsIO::saveWifi(const WifiCredentialStore& store, const char* path) {
-  JsonDocument doc;
-  doc["lastConnectedSsid"] = store.getLastConnectedSsid();
-
-  JsonArray arr = doc["credentials"].to<JsonArray>();
-  for (const auto& cred : store.getCredentials()) {
-    JsonObject obj = arr.add<JsonObject>();
-    obj["ssid"] = cred.ssid;
-    obj["password_obf"] = obfuscation::obfuscateToBase64(cred.password);
+  JsonArray legacyDays = doc["legacyReadingDays"].to<JsonArray>();
+  for (const auto& day : store.legacyReadingDays) {
+    JsonObject dayObj = legacyDays.add<JsonObject>();
+    dayObj["dayOrdinal"] = day.dayOrdinal;
+    dayObj["readingMs"] = day.readingMs;
   }
 
-  String json;
-  serializeJson(doc, json);
-  return Storage.writeFile(path, json);
-}
-
-bool JsonSettingsIO::loadWifi(WifiCredentialStore& store, const char* json, bool* needsResave) {
-  if (needsResave) *needsResave = false;
-  JsonDocument doc;
-  auto error = deserializeJson(doc, json);
-  if (error) {
-    LOG_ERR("WCS", "JSON parse error: %s", error.c_str());
-    return false;
+  JsonArray sessionLog = doc["sessionLog"].to<JsonArray>();
+  for (const auto& session : store.getSessionLog()) {
+    JsonObject sessionObj = sessionLog.add<JsonObject>();
+    sessionObj["dayOrdinal"] = session.dayOrdinal;
+    sessionObj["sessionMs"] = session.sessionMs;
   }
 
-  store.lastConnectedSsid = doc["lastConnectedSsid"] | std::string("");
-
-  store.credentials.clear();
-  JsonArray arr = doc["credentials"].as<JsonArray>();
-  for (JsonObject obj : arr) {
-    if (store.credentials.size() >= store.MAX_NETWORKS) break;
-    WifiCredential cred;
-    cred.ssid = obj["ssid"] | std::string("");
-    bool ok = false;
-    cred.password = obfuscation::deobfuscateFromBase64(obj["password_obf"] | "", &ok);
-    if (!ok || cred.password.empty()) {
-      cred.password = obj["password"] | std::string("");
-      if (!cred.password.empty() && needsResave) *needsResave = true;
-    }
-    store.credentials.push_back(cred);
-  }
-
-  LOG_DBG("WCS", "Loaded %zu WiFi credentials from file", store.credentials.size());
-  return true;
-}
-
-// ---- RecentBooksStore ----
-
-bool JsonSettingsIO::saveRecentBooks(const RecentBooksStore& store, const char* path) {
-  JsonDocument doc;
-  JsonArray arr = doc["books"].to<JsonArray>();
+  JsonArray books = doc["books"].to<JsonArray>();
   for (const auto& book : store.getBooks()) {
-    JsonObject obj = arr.add<JsonObject>();
+    JsonObject obj = books.add<JsonObject>();
+    obj["bookId"] = book.bookId;
     obj["path"] = book.path;
+    JsonArray knownPaths = obj["knownPaths"].to<JsonArray>();
+    for (const auto& knownPath : book.knownPaths) {
+      knownPaths.add(knownPath);
+    }
     obj["title"] = book.title;
     obj["author"] = book.author;
     obj["coverBmpPath"] = book.coverBmpPath;
+    obj["chapterTitle"] = book.chapterTitle;
+    obj["totalReadingMs"] = book.totalReadingMs;
+    obj["sessions"] = book.sessions;
+    obj["lastSessionMs"] = book.lastSessionMs;
+    obj["firstReadAt"] = book.firstReadAt;
+    obj["lastReadAt"] = book.lastReadAt;
+    obj["completedAt"] = book.completedAt;
+    obj["lastProgressPercent"] = book.lastProgressPercent;
+    obj["chapterProgressPercent"] = book.chapterProgressPercent;
+    obj["completed"] = book.completed;
+
+    JsonArray bookDays = obj["readingDays"].to<JsonArray>();
+    for (const auto& day : book.readingDays) {
+      JsonObject dayObj = bookDays.add<JsonObject>();
+      dayObj["dayOrdinal"] = day.dayOrdinal;
+      dayObj["readingMs"] = day.readingMs;
+    }
   }
 
-  String json;
-  serializeJson(doc, json);
-  return Storage.writeFile(path, json);
+  return saveJsonDocumentToFile("RST", path, doc);
 }
 
-bool JsonSettingsIO::loadRecentBooks(RecentBooksStore& store, const char* json) {
+bool JsonSettingsIO::loadReadingStats(ReadingStatsStore& store, const char* json) {
   JsonDocument doc;
   auto error = deserializeJson(doc, json);
   if (error) {
-    LOG_ERR("RBS", "JSON parse error: %s", error.c_str());
+    LOG_ERR("RST", "JSON parse error: %s", error.c_str());
     return false;
   }
 
-  store.recentBooks.clear();
-  JsonArray arr = doc["books"].as<JsonArray>();
-  for (JsonObject obj : arr) {
-    if (store.getCount() >= 10) break;
-    RecentBook book;
+  store.books.clear();
+  store.legacyReadingDays.clear();
+  store.readingDays.clear();
+  store.sessionLog.clear();
+  store.dirty = false;
+
+  const uint32_t formatVersion = doc["formatVersion"] | static_cast<uint32_t>(1);
+
+  auto appendReadingDays = [](std::vector<ReadingDayStats>& destination, JsonArray source) {
+    for (JsonVariant value : source) {
+      ReadingDayStats day;
+      if (value.is<JsonObject>()) {
+        JsonObject obj = value.as<JsonObject>();
+        day.dayOrdinal = obj["dayOrdinal"] | static_cast<uint32_t>(0);
+        day.readingMs = obj["readingMs"] | static_cast<uint64_t>(0);
+      } else {
+        day.dayOrdinal = value | static_cast<uint32_t>(0);
+        day.readingMs = 0;
+      }
+      if (day.dayOrdinal != 0) {
+        destination.push_back(day);
+      }
+    }
+  };
+
+  appendReadingDays(store.readingDays, doc["readingDays"].as<JsonArray>());
+  if (formatVersion >= 2) {
+    appendReadingDays(store.legacyReadingDays, doc["legacyReadingDays"].as<JsonArray>());
+    if (formatVersion < 6 && store.legacyReadingDays.empty()) {
+      store.legacyReadingDays = store.readingDays;
+    }
+  } else {
+    store.legacyReadingDays = store.readingDays;
+  }
+
+  if (formatVersion >= 4) {
+    for (JsonObject sessionObj : doc["sessionLog"].as<JsonArray>()) {
+      ReadingSessionLogEntry session;
+      session.dayOrdinal = sessionObj["dayOrdinal"] | static_cast<uint32_t>(0);
+      session.sessionMs = sessionObj["sessionMs"] | static_cast<uint32_t>(0);
+      if (session.dayOrdinal != 0 && session.sessionMs != 0) {
+        store.sessionLog.push_back(session);
+      }
+    }
+  } else {
+    store.dirty = true;
+  }
+
+  JsonArray books = doc["books"].as<JsonArray>();
+  for (JsonObject obj : books) {
+    ReadingBookStats book;
+    book.bookId = obj["bookId"] | std::string("");
     book.path = obj["path"] | std::string("");
+    if (book.path.empty()) {
+      continue;
+    }
+    for (JsonVariant value : obj["knownPaths"].as<JsonArray>()) {
+      const std::string knownPath = value | std::string("");
+      if (!knownPath.empty()) {
+        book.knownPaths.push_back(knownPath);
+      }
+    }
     book.title = obj["title"] | std::string("");
     book.author = obj["author"] | std::string("");
     book.coverBmpPath = obj["coverBmpPath"] | std::string("");
-    store.recentBooks.push_back(book);
+    book.chapterTitle = obj["chapterTitle"] | std::string("");
+    book.totalReadingMs = obj["totalReadingMs"] | static_cast<uint64_t>(0);
+    book.sessions = obj["sessions"] | static_cast<uint32_t>(0);
+    book.lastSessionMs = obj["lastSessionMs"] | static_cast<uint32_t>(0);
+    book.firstReadAt = obj["firstReadAt"] | static_cast<uint32_t>(0);
+    book.lastReadAt = obj["lastReadAt"] | static_cast<uint32_t>(0);
+    book.completedAt = obj["completedAt"] | static_cast<uint32_t>(0);
+    book.lastProgressPercent = obj["lastProgressPercent"] | static_cast<uint8_t>(0);
+    book.chapterProgressPercent = obj["chapterProgressPercent"] | static_cast<uint8_t>(0);
+    book.completed = obj["completed"] | false;
+    if (formatVersion >= 2) {
+      appendReadingDays(book.readingDays, obj["readingDays"].as<JsonArray>());
+    }
+    if (formatVersion < 3 || book.bookId.empty()) {
+      store.dirty = true;
+    }
+    store.books.push_back(std::move(book));
   }
 
-  LOG_DBG("RBS", "Recent books loaded from file (%d entries)", store.getCount());
+  if (formatVersion < 6) {
+    store.convertLegacyReadingDaysToUnassigned();
+    store.dirty = true;
+  }
+  store.rebuildAggregatedReadingDays();
+  LOG_DBG("RST", "Reading stats loaded from file (%d books)", static_cast<int>(store.books.size()));
   return true;
+}
+
+bool JsonSettingsIO::loadReadingStatsFromFile(ReadingStatsStore& store, const char* path) {
+  if (!Storage.exists(path)) {
+    return false;
+  }
+  const String json = Storage.readFile(path);
+  if (json.isEmpty()) {
+    return false;
+  }
+  return loadReadingStats(store, json.c_str());
+}
+
+// ---- AchievementsStore ----
+// achievements.json, format version 2. Written atomically (temp + rename).
+
+bool JsonSettingsIO::saveAchievements(const AchievementsStore& store, const char* path) {
+  JsonDocument doc;
+  doc["formatVersion"] = 2;
+  doc["accumulatedReadingMs"] = store.accumulatedReadingMs;
+  doc["countedSessions"] = store.countedSessions;
+  doc["totalBookmarksAdded"] = store.totalBookmarksAdded;
+  doc["longestSessionMs"] = store.longestSessionMs;
+  doc["goalDaysCount"] = store.goalDaysCount;
+  doc["currentGoalStreak"] = store.currentGoalStreak;
+  doc["maxGoalStreak"] = store.maxGoalStreak;
+  doc["lastGoalDayOrdinal"] = store.lastGoalDayOrdinal;
+  doc["resetDayOrdinal"] = store.resetDayOrdinal;
+  doc["resetDayBaselineMs"] = store.resetDayBaselineMs;
+
+  JsonArray states = doc["states"].to<JsonArray>();
+  for (const auto& state : store.states) {
+    JsonObject obj = states.add<JsonObject>();
+    obj["unlocked"] = state.unlocked;
+    obj["unlockedAt"] = state.unlockedAt;
+  }
+
+  JsonArray startedBooks = doc["startedBooks"].to<JsonArray>();
+  for (const auto& pathValue : store.startedBooks) {
+    startedBooks.add(pathValue);
+  }
+
+  JsonArray finishedBooks = doc["finishedBooks"].to<JsonArray>();
+  for (const auto& pathValue : store.finishedBooks) {
+    finishedBooks.add(pathValue);
+  }
+
+  return saveJsonDocumentToFile("ACH", path, doc);
+}
+
+bool JsonSettingsIO::loadAchievements(AchievementsStore& store, const char* json) {
+  JsonDocument doc;
+  auto error = deserializeJson(doc, json);
+  if (error) {
+    LOG_ERR("ACH", "JSON parse error: %s", error.c_str());
+    return false;
+  }
+
+  store.states = {};
+  store.startedBooks.clear();
+  store.finishedBooks.clear();
+  store.pendingUnlocks.clear();
+  store.dirty = false;
+  const uint32_t formatVersion = doc["formatVersion"] | static_cast<uint32_t>(1);
+
+  store.accumulatedReadingMs = doc["accumulatedReadingMs"] | static_cast<uint64_t>(0);
+  store.countedSessions = doc["countedSessions"] | static_cast<uint32_t>(0);
+  store.totalBookmarksAdded = doc["totalBookmarksAdded"] | static_cast<uint32_t>(0);
+  store.longestSessionMs = doc["longestSessionMs"] | static_cast<uint32_t>(0);
+  store.goalDaysCount = doc["goalDaysCount"] | static_cast<uint32_t>(0);
+  store.currentGoalStreak = doc["currentGoalStreak"] | static_cast<uint32_t>(0);
+  store.maxGoalStreak = doc["maxGoalStreak"] | static_cast<uint32_t>(0);
+  store.lastGoalDayOrdinal = doc["lastGoalDayOrdinal"] | static_cast<uint32_t>(0);
+  store.resetDayOrdinal = doc["resetDayOrdinal"] | static_cast<uint32_t>(0);
+  store.resetDayBaselineMs = doc["resetDayBaselineMs"] | static_cast<uint64_t>(0);
+  // Session serials are runtime-only; persisted values collide after ReadingStatsStore resets on reboot.
+  store.lastProcessedSessionSerial = 0;
+
+  JsonArray states = doc["states"].as<JsonArray>();
+  size_t stateIndex = 0;
+  for (JsonObject obj : states) {
+    if (stateIndex >= store.states.size()) {
+      break;
+    }
+    store.states[stateIndex].unlocked = obj["unlocked"] | false;
+    store.states[stateIndex].unlockedAt = obj["unlockedAt"] | static_cast<uint32_t>(0);
+    ++stateIndex;
+  }
+
+  for (JsonVariant value : doc["startedBooks"].as<JsonArray>()) {
+    std::string bookKey = value | std::string("");
+    if (formatVersion < 2 && !bookKey.empty()) {
+      if (const auto* statsBook = READING_STATS.findMatchingBookForPath(bookKey)) {
+        bookKey = statsBook->bookId;
+      } else {
+        bookKey = BookIdentity::resolveStableBookId(bookKey);
+      }
+      store.dirty = true;
+    }
+    if (!bookKey.empty()) {
+      store.startedBooks.push_back(bookKey);
+    }
+  }
+
+  for (JsonVariant value : doc["finishedBooks"].as<JsonArray>()) {
+    std::string bookKey = value | std::string("");
+    if (formatVersion < 2 && !bookKey.empty()) {
+      if (const auto* statsBook = READING_STATS.findMatchingBookForPath(bookKey)) {
+        bookKey = statsBook->bookId;
+      } else {
+        bookKey = BookIdentity::resolveStableBookId(bookKey);
+      }
+      store.dirty = true;
+    }
+    if (!bookKey.empty()) {
+      store.finishedBooks.push_back(bookKey);
+    }
+  }
+
+  return true;
+}
+
+bool JsonSettingsIO::loadAchievementsFromFile(AchievementsStore& store, const char* path) {
+  if (!Storage.exists(path)) {
+    return false;
+  }
+  const String json = Storage.readFile(path);
+  if (json.isEmpty()) {
+    return false;
+  }
+  return loadAchievements(store, json.c_str());
 }

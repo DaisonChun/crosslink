@@ -1,5 +1,8 @@
 #include "Logging.h"
 
+#include <BoardConfig.h>
+#include <esp_rom_sys.h>
+
 #include <string>
 
 #define MAX_ENTRY_LEN 256
@@ -59,9 +62,15 @@ void logPrintf(const char* level, const char* origin, const char* format, ...) {
     }
   }
   va_end(args);
-  if (logSerial) {
-    logSerial.print(buf);
-  }
+#if FREEINK_LOG_TRANSPORT == FREEINK_LOG_TRANSPORT_ROM_PRINTF
+  // ROM output also works before Arduino serial constructors and begin().
+  esp_rom_printf("%s", buf);
+#else
+  // Write even when `logSerial` reports disconnected: after a brief SOF-watchdog flap
+  // (common at the 10 MHz low-power clock) HWCDC keeps `connected` false until its next
+  // TX interrupt. write() queues without blocking in that state and re-arms that interrupt.
+  if (loggingSerialStarted) logSerial.print(buf);
+#endif
   addToLogRingBuffer(buf);
 }
 

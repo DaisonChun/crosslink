@@ -1,7 +1,14 @@
 .pio
+/.platformio
 .idea
 .DS_Store
 .vscode
+.zed
+open-x4-sdk
+fs_
+/simulator/build*/
+/simulator/arduino-host/build/
+/simulator/sd_root/
 lib/EpdFont/fontsrc
 lib/I18n/I18nKeys.h
 lib/I18n/I18nStrings.h
@@ -13,5 +20,21 @@ build
 /compile_commands.json
 /.cache
 .history/
-/.venv
+**/.venv/
 *.local*
+*.cpfont
+lib/EpdFont/scripts/downloaded_fonts/
+lib/EpdFont/scripts/instanced_fonts/
+lib/EpdFont/scripts/output/
+# Legacy WeRead API key files may still contain secrets — never commit them.
+weread_apikey*.txt
+weread_apikey*.bin
+
+/managed_components
+/.dummy
+/CMakeLists.txt
+/dependencies.lock
+/sdkconfig.*
+sdkconfig.sticky
+sdkconfig.x4pro
+flake.*

@@ -1,62 +1,72 @@
-# Project Vision & Scope: CrossPoint Reader
+# CrossMux Vision & Scope
 
-The goal of CrossPoint Reader is to create an efficient, open-source reading experience for the Xteink X4. We believe a
-dedicated e-reader should do one thing exceptionally well: **facilitate focused reading.**
+CrossMux is a community fork of CrossPoint Reader for ESP32 e-ink devices.
+Reading comes first: reliable book rendering, legible typography, and responsive
+navigation remain the core. Lightweight apps, reading analytics, standby faces,
+and on-demand services are also part of this fork.
 
-## 1. Core Mission
+## What belongs here
 
-To provide a lightweight, high-performance firmware that maximizes the potential of the X4, prioritizing legibility and
-usability over "swiss-army-knife" functionality.
+- **Reading and library workflows:** EPUB/TXT rendering, typography, fonts,
+  dictionaries, bookmarks, progress, local book management, and accessibility.
+- **Reading analytics:** statistics, heatmaps, profiles, and achievements.
+- **Lightweight apps and customization:** games, small tools, AirPage image
+  delivery, themes, clocks, and almanac faces suited to e-ink interaction.
+- **On-demand connectivity:** file transfer, OPDS, Calibre, progress sync,
+  WeRead, content downloads, and OTA. Existing foreground live modes are
+  supported; their connection lifetime and idle-sleep behavior must be explicit.
+- **Device support and engineering:** HAL/SDK integration, simulators, tests,
+  and changes that improve memory use, Flash headroom, stability, or maintenance.
 
-## 2. Scope
+These categories permit proposals for similar extensions; they do not freeze
+CrossMux at its current app list. An upstream feature freeze or a feature's
+presence in another fork is not by itself a reason to reject it here.
 
-### In-Scope
+## The acceptance test
 
-*These are features that directly improve the primary purpose of the device.*
+Before adding an activity, setting, service, or dependency, explain:
 
-* **User Experience:** E.g. User-friendly interfaces, and interactions, both inside the reader and navigating the
-  firmware. This includes things like button mapping, book loading, and book navigation like bookmarks.
-* **Document Rendering:** E.g. Support for rendering documents (primarily EPUB) and improvements to the rendering
-  engine.
-* **Format Optimization:** E.g. Efficiently parsing EPUB (CSS/Images) and other documents within the device's
-  capabilities.
-* **Typography & Legibility:** E.g. Custom font support, hyphenation engines, and adjustable line spacing.
-* **E-Ink Driver Refinement:** E.g. Reducing full-screen flashes (ghosting management) and improving general rendering.
-* **Library Management:** E.g. Simple, intuitive ways to organize and navigate a collection of books.
-* **Local Transfer:** E.g. Simple, "pull" based book loading via a basic web-server or public and widely-used standards.
-* **Language Support:** E.g. Support for multiple languages both in the reader and in the interfaces.
-* **Reference Tools:** E.g. Local dictionary lookup. Providing quick, offline definitions to enhance comprehension 
-  without breaking focus.
-* **Clock Display (device dependent):** 
+1. **User benefit:** which reading or lightweight e-ink use case it serves.
+2. **Resource cost:** steady-state and peak RAM, largest required heap block,
+   Flash/OTA-slot headroom, and persistent storage. Shared code must still fit
+   the ESP32-C3 baseline of about 380KB usable RAM without PSRAM. S3 resources
+   are target-specific, not extra memory available to every device.
+3. **Power and lifetime:** when networking or tasks start and stop, how idle
+   sleep works, and what is released when leaving the activity.
+4. **Maintenance:** whether an existing activity, helper, setting, or SD asset
+   already solves the need; what new dependencies and failure modes it adds.
 
-| Device | Scope |
-| -- | -- |
-| X3 | The X3 uses a dedicated DS3231 RTC, which maintains accurate time across sleep cycles and can be treated as a reliable wall clock. |
-| X4 | The X4 relies on the ESP32-C3's internal RTC, which drifts significantly during deep sleep. NTP sync could correct this, with an appropriate user experience around connecting to the internet on wake or on demand. This causes some tension with the **Active Connectivity** section below, so please open a discussion about this UX if it's a feature you would find useful. |
+Measure resource claims where possible and label unmeasured costs as estimates.
+A successful compile or simulator run does not establish hardware stability,
+battery life, or display quality. Include device verification appropriate to
+the change, and state remaining acceptance work.
 
-### Out-of-Scope
+## Limits
 
-*These items are rejected because they compromise the device's stability or mission.*
+CrossMux is not a general-purpose tablet. Full web browsing, general writing or
+media suites, and PDF rendering remain outside the current project scope.
+Unbounded background networking, persistent workloads that prevent normal
+sleep, and features that compromise the reader's resource budget are also out.
+An on-demand connector or small app is evaluated by the acceptance test above,
+not rejected solely because it is networked or is not a reader screen.
 
-* **Interactive Apps:** No Notepads, Calculators, or Games. This is a reader, not a PDA.
-* **Active Connectivity:** No RSS readers, News aggregators, or Web browsers. Background Wi-Fi tasks drain the battery
-  and complicate the single-core CPU's execution.
-* **Media Playback:** No Audio players or Audio-books.
-* **Complex Annotation:** No typed out notes. These features are better suited for devices with better input
-  capabilities and more powerful chips.
+Keep device-specific behavior behind the HAL/SDK, and apply the same memory,
+input, translation, and lifecycle rules to apps as to the reader. See
+[AGENTS.md](./AGENTS.md) and the [engineering reference](./docs/engineering/index.md).
 
-### In-scope — Technically Unsupported
+## Working with upstream
 
-*These features align with CrossPoint's goals but are impractical on the current hardware or produce poor UX.*
+CrossPoint is the upstream foundation and has its own reading-focused product
+scope. Reusable, product-neutral improvements to its existing low-level
+infrastructure can be proposed upstream when they avoid substantial dependency,
+resource, or maintenance costs. CrossMux-specific apps, UI, services, and product
+policy remain here unless CrossPoint independently adopts them. Upstream's scope
+or feature freeze does not restrict the CrossMux acceptance test above.
 
-* **PDF Rendering:** PDFs are fixed-layout documents, so rendering them requires displaying pages as images rather than reflowable text — resulting in constant panning and zooming that makes for a poor reading experience on e-ink.
+## Proposing changes
 
-## 3. Idea Evaluation
-
-While I appreciate the desire to add new and exciting features to CrossPoint Reader, CrossPoint Reader is designed to be
-a lightweight, reliable, and performant e-reader. Things which distract or compromise the device's core mission will not
-be accepted. As a guiding question, consider if your idea improve the "core reading experience" for the average user,
-and, critically, not distract from that reading experience.
-
-> **Note to Contributors:** If you are unsure if your idea fits the scope, please open a **Discussion** before you start
-> coding!
+Use [CrossMux Issues](https://github.com/0x1abin/crossmux/issues) to discuss a
+substantial addition before investing in it. Keep proposals concrete: intended
+behavior, device targets, resource tradeoffs, and verification. Small fixes and
+documentation improvements can go directly through the
+[contribution workflow](./docs/contributing/development-workflow.md).
